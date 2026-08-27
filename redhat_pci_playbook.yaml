@@ -1,0 +1,312 @@
+---
+- name: Full PCI for RHEL
+  hosts: rhel_pci
+  become: yes
+  gather_facts: yes
+
+  vars:
+    rsyslog_remote: "172.27.11.132:514"
+    pw_minlen: 12
+    pw_remember: 4
+    faillock_deny: 6
+    faillock_unlock_time: 1800
+    ssh_service_name_map:
+      RedHat: sshd
+      Debian: ssh
+    authselect_profile_id: "custom/pci"
+    sshd_template_path: "templates/sshd_config.j2"
+    banner_text: |
+      ##########################################################################
+      #                                            ________________            #
+      #      ***      ********       *********     |               \           #
+      #      ***      **********    * ********     |                \          #
+      #      ***      ***********  * *             |_________________\____     #
+      #      ***      ***********  * *             |                      \    #
+      #      ***      ***********  * *             |_______________________\   #
+      #      *******  **********    * ********     |              \            #
+      #      *******  *********      * *******     |_______________\           #
+      #                                                                        #
+      #  WARNING:  Unauthorized access to this system is forbidden             #
+      #  and will be prosecuted by law. By accessing this system,you agree     #
+      #  that your actions may be monitored if unauthorized usage is suspected #
+      ##########################################################################
+
+
+  pre_tasks:
+    - name: Ensure playbook runs only on RedHat family
+      assert:
+        that:
+          - ansible_facts['os_family'] == "RedHat"
+        fail_msg: "This playbook is intended for RHEL-family systems only."
+        success_msg: "Running on RedHat-family system."
+
+  tasks:
+    # ---------------------------
+    # rsyslog remote logging
+    # ---------------------------
+    - name: Ensure remote rsyslog config exists
+      copy:
+        dest: /etc/rsyslog.d/remote.conf
+        content: "*.* @{{ rsyslog_remote }}\n"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: restart rsyslog
+
+    # ---------------------------
+    # Legal banner
+    # ---------------------------
+    - name: Ensure legal banner set
+      copy:
+        dest: /etc/issue.net
+        content: "{{ banner_text }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    # ---------------------------
+    # login.defs (password aging)
+    # ---------------------------
+    - name: Ensure PASS_* values in /etc/login.defs
+      block:
+        - name: Set PASS_MAX_DAYS = 90
+          lineinfile:
+            path: /etc/login.defs
+            regexp: '^PASS_MAX_DAYS'
+            line: 'PASS_MAX_DAYS   90'
+            create: yes
+            backup: yes
+
+        - name: Set PASS_MIN_DAYS = 0
+          lineinfile:
+            path: /etc/login.defs
+            regexp: '^PASS_MIN_DAYS'
+            line: 'PASS_MIN_DAYS   0'
+
+        - name: Set PASS_MIN_LEN = {{ pw_minlen }}
+          lineinfile:
+            path: /etc/login.defs
+            regexp: '^PASS_MIN_LEN'
+            line: 'PASS_MIN_LEN    {{ pw_minlen }}'
+
+        - name: Set PASS_WARN_AGE = 7
+          lineinfile:
+            path: /etc/login.defs
+            regexp: '^PASS_WARN_AGE'
+            line: 'PASS_WARN_AGE   7'
+
+    # ---------------------------
+    # pwquality.conf
+    # ---------------------------
+    - name: Ensure pwquality.conf exists
+      file:
+        path: /etc/security/pwquality.conf
+        state: touch
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Configure pwquality.minlen
+      lineinfile:
+        path: /etc/security/pwquality.conf
+        regexp: '^minlen\s*='
+        line: "minlen = {{ pw_minlen }}"
+        backup: yes
+
+    - name: Configure pwquality maxrepeat
+      lineinfile:
+        path: /etc/security/pwquality.conf
+        regexp: '^maxrepeat\s*='
+        line: 'maxrepeat = 3'
+
+    - name: Configure pwquality credit rules
+      lineinfile:
+        path: /etc/security/pwquality.conf
+        regexp: '^ucredit\s*='
+        line: 'ucredit = -1'
+
+    - lineinfile:
+        path: /etc/security/pwquality.conf
+        regexp: '^lcredit\s*='
+        line: 'lcredit = -1'
+
+    - lineinfile:
+        path: /etc/security/pwquality.conf
+        regexp: '^dcredit\s*='
+        line: 'dcredit = -1'
+
+    - lineinfile:
+        path: /etc/security/pwquality.conf
+        regexp: '^ocredit\s*='
+        line: 'ocredit = -1'
+
+    - name: Ensure reject_username present
+      lineinfile:
+        path: /etc/security/pwquality.conf
+        regexp: '^reject_username'
+        line: 'reject_username'
+        insertafter: EOF
+
+    - name: Ensure enforce_for_root present
+      lineinfile:
+        path: /etc/security/pwquality.conf
+        regexp: '^enforce_for_root'
+        line: 'enforce_for_root'
+        insertafter: EOF
+
+    - name: Ensure enforcing = 1 present (hard fail)
+      lineinfile:
+        path: /etc/security/pwquality.conf
+        regexp: '^enforcing\s*='
+        line: 'enforcing = 1'
+        insertafter: EOF
+
+    # ---------------------------
+    # pwhistory.conf
+    # ---------------------------
+    - name: Ensure pwhistory.conf exists
+      copy:
+        dest: /etc/security/pwhistory.conf
+        content: "remember = {{ pw_remember }}\n"
+        owner: root
+        group: root
+        mode: "0644"
+        backup: yes
+
+    # ---------------------------
+    # faillock.conf
+    # ---------------------------
+    - name: Ensure faillock.conf exists with deny/unlock_time/audit
+      copy:
+        dest: /etc/security/faillock.conf
+        content: |
+          deny = {{ faillock_deny }}
+          unlock_time = {{ faillock_unlock_time }}
+          audit
+          silent
+        owner: root
+        group: root
+        mode: "0644"
+        backup: yes
+
+    # ---------------------------
+    # authselect custom profile creation
+    # ---------------------------
+    - name: Check if authselect custom profile directory exists
+      stat:
+        path: "/etc/authselect/{{ authselect_profile_id }}"
+      register: authselect_custom_dir
+
+    - name: Create custom authselect profile based on sssd (if missing)
+      command: authselect create-profile pci --base-on sssd
+      when: not authselect_custom_dir.stat.exists
+      register: authselect_create
+      changed_when: "'created' in authselect_create.stdout or 'Profile' in authselect_create.stdout"
+
+    # ---------------------------
+    # Modify the custom profile pam files to enforce pwquality and pwhistory
+    # ---------------------------
+    - name: Ensure pam_pwquality line contains retry and enforce_for_root in custom system-auth
+      replace:
+        path: "/etc/authselect/{{ authselect_profile_id }}/system-auth"
+        regexp: '^(password\s+requisite\s+pam_pwquality\.so).*'
+        replace: 'password    requisite    pam_pwquality.so retry=3 enforce_for_root'
+        backup: yes
+      when: authselect_custom_dir.stat.exists or (authselect_create is defined and authselect_create is changed)
+
+    - name: Ensure pam_pwquality line contains retry and enforce_for_root in custom password-auth
+      replace:
+        path: "/etc/authselect/{{ authselect_profile_id }}/password-auth"
+        regexp: '^(password\s+requisite\s+pam_pwquality\.so).*'
+        replace: 'password    requisite    pam_pwquality.so retry=3 enforce_for_root'
+        backup: yes
+      when: authselect_custom_dir.stat.exists or (authselect_create is defined and authselect_create is changed)
+
+    - name: Ensure pam_pwhistory present in custom system-auth with remember
+      replace:
+        path: "/etc/authselect/{{ authselect_profile_id }}/system-auth"
+        regexp: '^(password\s+requisite\s+pam_pwhistory\.so.*|#.*pam_pwhistory\.so.*)'
+        replace: 'password    requisite    pam_pwhistory.so remember={{ pw_remember }} use_authtok'
+        backup: yes
+      when: authselect_custom_dir.stat.exists or (authselect_create is defined and authselect_create is changed)
+
+    - name: Ensure pam_pwhistory present in custom password-auth with remember
+      replace:
+        path: "/etc/authselect/{{ authselect_profile_id }}/password-auth"
+        regexp: '^(password\s+requisite\s+pam_pwhistory\.so.*|#.*pam_pwhistory\.so.*)'
+        replace: 'password    requisite    pam_pwhistory.so remember={{ pw_remember }} use_authtok'
+        backup: yes
+      when: authselect_custom_dir.stat.exists or (authselect_create is defined and authselect_create is changed)
+
+    # ---------------------------
+    # Activate the custom authselect profile
+    # ---------------------------
+    - name: Select custom/pci authselect profile with faillock
+      command: authselect select {{ authselect_profile_id }} with-faillock --force
+      register: authselect_select
+      changed_when: "'Profile was already selected' not in authselect_select.stdout"
+
+    - name: Apply authselect changes
+      command: authselect apply-changes
+      when: authselect_select is changed
+
+    # ---------------------------
+    # Deploy hardened sshd_config
+    # ---------------------------
+    - name: Ensure PCI SSH settings present in main sshd_config
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^{{ item.key }}'
+        line: '{{ item.key }} {{ item.value }}'
+        insertbefore: '^Include'
+        backup: yes
+      loop:
+        - { key: 'PermitRootLogin', value: 'no' }
+        - { key: 'PasswordAuthentication', value: 'yes' }
+        - { key: 'PermitEmptyPasswords', value: 'no' }
+        - { key: 'MaxAuthTries', value: '4' }
+        - { key: 'ClientAliveInterval', value: '120' }
+        - { key: 'ClientAliveCountMax', value: '3' }
+        - { key: 'X11Forwarding', value: 'no' }
+      notify: reload sshd
+
+    - name: Validate full SSH configuration
+      command: sshd -t
+      changed_when: false
+
+    # ---------------------------
+    # Final checks / debug
+    # ---------------------------
+    - name: Show active authselect profile
+      command: authselect current
+      register: authselect_current
+      changed_when: false
+
+    - name: Show PAM pwquality lines
+      command: grep pwquality /etc/pam.d/system-auth /etc/pam.d/password-auth
+      register: pam_pwq
+      changed_when: false
+
+    - name: Show pwquality.conf content (relevant lines)
+      shell: |
+        grep -E "minlen|ucredit|lcredit|dcredit|ocredit|enforcing|enforce_for_root" /etc/security/pwquality.conf || true
+      register: pwq_conf
+      changed_when: false
+
+    - name: Debug summary
+      debug:
+        msg:
+          - "authselect: {{ authselect_current.stdout | default('unknown') }}"
+          - "pam pwquality lines: {{ pam_pwq.stdout | default('none') }}"
+          - "pwquality.conf: {{ pwq_conf.stdout | default('none') }}"
+
+  handlers:
+    - name: reload sshd
+      service:
+        name: "{{ ssh_service_name_map[ansible_facts['os_family']] | default('sshd') }}"
+        state: reloaded
+
+    - name: restart rsyslog
+      service:
+        name: rsyslog
+        state: restarted
